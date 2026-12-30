@@ -18,14 +18,15 @@
 """Dashboard datasource payload regression tests."""
 
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Callable, NamedTuple
+from typing import Any, NamedTuple
 from unittest.mock import MagicMock, patch, PropertyMock
 
 import pyarrow as pa
 import pytest
 from flask import g
+from sqlalchemy.exc import DatabaseError, DBAPIError
 from superset_core.semantic_layers.types import Dimension, Grains
 
 from superset import security_manager
@@ -70,9 +71,23 @@ pytest_plugins: list[str] = ["tests.unit_tests.semantic_layers.models_test"]
 @pytest.fixture(autouse=True)
 def datasource_access() -> Iterator[None]:
     """Default metadata fixtures to an authorized principal."""
-    with patch(
-        "superset.models.dashboard.security_manager.can_access_all_datasources",
-        return_value=True,
+    with (
+        patch(
+            "superset.models.dashboard.security_manager.can_access_all_datasources",
+            return_value=True,
+        ),
+        patch(
+            "superset.models.dashboard.security_manager.can_view_all_published_dashboards",
+            return_value=False,
+        ),
+        patch(
+            "superset.models.dashboard.security_manager.can_view_all_dashboards",
+            return_value=False,
+        ),
+        patch(
+            "superset.models.dashboard.security_manager.can_view_all_charts",
+            return_value=False,
+        ),
     ):
         yield
 
@@ -431,6 +446,16 @@ def test_dashboard_table_serialization_includes_capabilities_and_parent() -> Non
         "partition_filter_mapping",
         "column_types",
         "column_names",
+        "capabilities",
+    }
+    assert serialized["capabilities"] == {
+        "operations": [
+            "ADHOC_METRICS",
+            "FILTERED_ROWS",
+            "RAW_ROWS",
+            "ROW_SAMPLE",
+            "SQL_HANDOFF",
+        ]
     }
     assert serialized["parent"] == {"name": "Warehouse"}
     assert serialized["database"]["name"] == "Warehouse"
@@ -1396,6 +1421,7 @@ def test_inaccessible_fields_keep_every_entry_and_exclude_labels() -> None:
         "database",
         "parent",
         "semantic_view_features",
+        "capabilities",
         "columns",
         "column_names",
         "column_types",
@@ -2408,3 +2434,125 @@ def test_dashboard_datasets_non_guest_semantic_labels_unchanged(
     else:
         assert "verbose_map" not in payload
         mock_implementation.get_dimensions.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("payload_capabilities", "can_access", "expected"),
+    [
+        ({"operations": []}, True, {"operations": []}),
+        ({"operations": ["ADHOC_METRICS"]}, True, {"operations": ["ADHOC_METRICS"]}),
+        (None, True, None),
+        ({"operations": ["ADHOC_METRICS"]}, False, None),
+    ],
+)
+def test_dashboard_dataset_operations_survive_serialization(
+    payload_capabilities: dict[str, Any] | None,
+    can_access: bool,
+    expected: dict[str, Any] | None,
+) -> None:
+    """The declared list reaches the dashboard, empty included, for readers only.
+
+    A missing list stays missing so clients keep treating it as unknown, and
+    placeholders for inaccessible datasets keep only their host-safe flags.
+    """
+    payload: dict[str, Any] = {"id": 7, "uid": "7__table", "supports_samples": True}
+    if payload_capabilities is not None:
+        payload["capabilities"] = payload_capabilities
+    with (
+        patch(
+            "superset.dashboards.api.security_manager.can_access_datasource",
+            return_value=can_access,
+        ),
+        patch(
+            "superset.dashboards.schemas.security_manager.is_guest_user",
+            return_value=False,
+        ),
+    ):
+        serialized: dict[str, Any] = DashboardRestApi()._serialize_dashboard_dataset(
+            SqlaTable(id=7, table_name="orders"), payload
+        )
+    if expected is None:
+        assert "capabilities" not in serialized
+    else:
+        assert serialized["capabilities"] == expected
+    assert serialized["supports_samples"] is True
+
+
+def _snowflake_no_default_role_error(*, engine_error: bool) -> DBAPIError:
+    """The driver failure raised when a Snowflake user has no default role."""
+    ex = DatabaseError(
+        "SELECT 1",
+        None,
+        Exception(
+            "390194 (08001): None: Failed to connect to DB: "
+            "acct.snowflakecomputing.com:443. No default role has been "
+            "assigned to the user, contact a local system administrator to "
+            "assign a default role and retry."
+        ),
+    )
+    if engine_error:
+        ex._superset_database_engine_error = True
+    return ex
+
+
+def test_dashboard_datasets_database_connection_error_is_a_422(
+    client: Any, full_api_access: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A misconfigured analytics database yields a 422 and a warning, not a 500."""
+    table: SqlaTable = _labelled_table()
+    chart: Slice = _chart(11, table, groupby=["region"], metrics=["revenue"])
+    dashboard: Dashboard = Dashboard(
+        id=17, slices=[chart], published=True, viewers=[_viewer(1)]
+    )
+
+    with (
+        _as_regular_user(admin=True),
+        patch.object(
+            SqlaTable,
+            "select_star",
+            new_callable=PropertyMock,
+            side_effect=_snowflake_no_default_role_error(engine_error=True),
+        ),
+        caplog.at_level("WARNING", logger="superset.dashboards.api"),
+    ):
+        call: _DatasetsCall = _get_datasets(client, dashboard)
+
+    assert call.response.status_code == 422
+    assert call.response.json["message"] == (
+        "There was an error connecting to the database"
+    )
+    assert "snowflakecomputing" not in call.response.get_data(as_text=True)
+    assert any(
+        record.levelname == "WARNING" and "build its datasets" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_dashboard_datasets_unmarked_database_error_is_not_downgraded(
+    client: Any, full_api_access: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Only errors from a Database model engine are converted to a 422."""
+    table: SqlaTable = _labelled_table()
+    chart: Slice = _chart(11, table, groupby=["region"], metrics=["revenue"])
+    dashboard: Dashboard = Dashboard(
+        id=17, slices=[chart], published=True, viewers=[_viewer(1)]
+    )
+
+    with (
+        _as_regular_user(admin=True),
+        patch.object(
+            SqlaTable,
+            "select_star",
+            new_callable=PropertyMock,
+            side_effect=_snowflake_no_default_role_error(engine_error=False),
+        ),
+        caplog.at_level("WARNING"),
+    ):
+        call: _DatasetsCall = _get_datasets(client, dashboard)
+
+    # Left to the generic handler, which keeps reporting it at ERROR level.
+    assert call.response.status_code == 422
+    assert not any(
+        "build its datasets" in record.getMessage() for record in caplog.records
+    )
+    assert any(record.levelname == "ERROR" for record in caplog.records)

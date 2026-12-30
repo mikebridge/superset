@@ -407,6 +407,41 @@ def test_spark_identifier_quote_uses_backticks() -> None:
     }
 
 
+@pytest.mark.parametrize("engine_spec", ["hive", "spark", "databricks"])
+@pytest.mark.parametrize(
+    "method,expected",
+    [
+        ("epoch_to_dttm", "from_unixtime({col})"),
+        (
+            "epoch_ms_to_dttm",
+            "from_unixtime(CAST(FLOOR(({col}) / 1000) AS BIGINT))",
+        ),
+        (
+            "epoch_us_to_dttm",
+            "from_unixtime(CAST(FLOOR(({col}) / 1000000) AS BIGINT))",
+        ),
+    ],
+)
+def test_epoch_to_dttm_passes_whole_seconds(
+    engine_spec: str, method: str, expected: str
+) -> None:
+    """
+    Hive's ``from_unixtime`` rejects anything but INT and BIGINT, and dividing
+    two integers returns a DOUBLE. Spark SQL and Databricks interactive
+    clusters inherit the templates.
+    """
+    from superset.db_engine_specs.databricks import DatabricksHiveEngineSpec
+    from superset.db_engine_specs.hive import HiveEngineSpec
+    from superset.db_engine_specs.spark import SparkEngineSpec
+
+    specs = {
+        "hive": HiveEngineSpec,
+        "spark": SparkEngineSpec,
+        "databricks": DatabricksHiveEngineSpec,
+    }
+    assert getattr(specs[engine_spec], method)() == expected
+
+
 def test_hive_does_not_guess_the_epoch_partition_bucket() -> None:
     """
     `unix_timestamp(:value)` only belongs on engines where it parses. The
@@ -610,6 +645,51 @@ def test_fetch_data_preserves_clean_cursor_on_time_limits(
     assert cursor._operationHandle is not None
     cursor._connection._transport.close.assert_not_called()
     cursor.close.assert_not_called()
+
+
+def test_handle_cursor_cancels_when_query_row_was_deleted() -> None:
+    """
+    Removing a running query from SQL Lab's history stops it and then deletes
+    its row. If the delete lands before the next poll, the worker can't read
+    STOPPED anymore, so a missing row has to cancel the query too.
+    """
+    from sqlalchemy.exc import NoResultFound
+
+    from superset.db_engine_specs.hive import HiveEngineSpec
+
+    # The pyhive driver needs thrift, which is not always installed.
+    states = Mock(
+        INITIALIZED_STATE="INITIALIZED_STATE",
+        RUNNING_STATE="RUNNING_STATE",
+        FINISHED_STATE="FINISHED_STATE",
+    )
+    hive = Mock(ttypes=Mock(TOperationState=states))
+
+    app: Flask = Flask(__name__)
+    app.config["DB_POLL_INTERVAL_SECONDS"] = {"hive": 0}
+    query: Mock = Mock(id=1, progress=0, status="running")
+    cursor: Mock = Mock()
+    # Finite, so a missed cancel shows up as a failed assertion rather than a
+    # loop that never ends.
+    cursor.poll.side_effect = [
+        Mock(operationState=states.RUNNING_STATE),
+        Mock(operationState=states.FINISHED_STATE),
+    ]
+    cursor.fetch_logs.return_value = []
+    with (
+        app.app_context(),
+        patch("superset.db_engine_specs.hive.db") as db,
+        patch("superset.db_engine_specs.hive.time.sleep"),
+        patch.dict("sys.modules", {"pyhive": Mock(hive=hive), "pyhive.hive": hive}),
+    ):
+        db.session.query.return_value.filter_by.return_value.one.side_effect = (
+            NoResultFound()
+        )
+        with pytest.raises(NoResultFound):
+            HiveEngineSpec.handle_cursor(cursor, query)
+
+    cursor.cancel.assert_called_once_with()
+    cursor.fetch_logs.assert_not_called()
 
 
 def test_alias_unnamed_projections_not_inherited() -> None:
